@@ -1,7 +1,6 @@
 using System.Drawing;
-using Windows.Graphics.Imaging;
-using Windows.Media.Ocr;
-using Windows.Storage.Streams;
+using System.Runtime.InteropServices;
+using Tesseract;
 
 namespace WFOCR;
 
@@ -109,7 +108,7 @@ public class MainForm : Form
 
         try
         {
-            var (text, lineRects) = await RecognizeTextAndLinesAsync(path);
+            var (text, lineRects) = await Task.Run(() => RecognizeTextAndLinesTesseract(path));
             _ocrLineRects = lineRects.ToList();
 
             txtResult.Text = string.IsNullOrWhiteSpace(text) ? "(No text found)" : text;
@@ -128,37 +127,33 @@ public class MainForm : Form
         return ext is ".png" or ".jpg" or ".jpeg" or ".bmp" or ".tif" or ".tiff" or ".gif" or ".webp";
     }
 
-    private static async Task<(string Text, IReadOnlyList<RectangleF> LineRects)> RecognizeTextAndLinesAsync(string filePath)
+    private static (string Text, IReadOnlyList<RectangleF> LineRects) RecognizeTextAndLinesTesseract(string filePath)
     {
-        byte[] bytes = await File.ReadAllBytesAsync(filePath);
+        var dataPath = Path.Combine(AppContext.BaseDirectory, "tessdata");
+        if (!Directory.Exists(dataPath))
+            throw new DirectoryNotFoundException($"tessdata folder not found: {dataPath}");
 
-        using var ras = new InMemoryRandomAccessStream();
-        using (var writer = new DataWriter(ras.GetOutputStreamAt(0)))
-        {
-            writer.WriteBytes(bytes);
-            await writer.StoreAsync();
-            await writer.FlushAsync();
-        }
-        ras.Seek(0);
+        using var engine = new TesseractEngine(dataPath, "eng", EngineMode.Default);
+        using var bmp = new Bitmap(filePath);
+        using var pix = PixConverter.ToPix(bmp);
+        using var page = engine.Process(pix);
 
-        var decoder = await BitmapDecoder.CreateAsync(ras);
-        var bitmap = await decoder.GetSoftwareBitmapAsync(
-            BitmapPixelFormat.Bgra8,
-            BitmapAlphaMode.Premultiplied);
-
-        var engine = OcrEngine.TryCreateFromUserProfileLanguages()
-                     ?? throw new InvalidOperationException("Unable to create OCR engine.");
-
-        var result = await engine.RecognizeAsync(bitmap);
+        var text = page.GetText() ?? string.Empty;
 
         var rects = new List<RectangleF>();
-        foreach (var line in result.Lines)
-        {
-            var r = line.BoundingRect;
-            rects.Add(new RectangleF((float)r.X, (float)r.Y, (float)r.Width, (float)r.Height));
-        }
+        using var iter = page.GetIterator();
+        iter.Begin();
 
-        return (result.Text ?? string.Empty, rects);
+        do
+        {
+            if (iter.TryGetBoundingBox(PageIteratorLevel.TextLine, out var r))
+            {
+                rects.Add(new RectangleF(r.X1, r.Y1, r.Width, r.Height));
+            }
+        }
+        while (iter.Next(PageIteratorLevel.TextLine));
+
+        return (text, rects);
     }
 
     private void Pic_Paint(object? sender, PaintEventArgs e)
